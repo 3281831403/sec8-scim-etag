@@ -33,7 +33,7 @@ def limits(mode=DEFAULT_MODE):
     """Return the caps that an update in this mode must obey."""
     if mode not in MODES:
         raise ValueError(ERROR)
-    entry = MODES[DEFAULT_MODE]
+    entry = MODES[mode]
     return {
         "mode": mode,
         "max_operations": entry["max_operations"],
@@ -44,12 +44,17 @@ def limits(mode=DEFAULT_MODE):
 
 def canonical_json(value):
     """Compact JSON whose key order never depends on insertion order."""
-    return json.dumps(value, separators=(",", ":"), ensure_ascii=True)
+    return json.dumps(
+        value,
+        separators=(",", ":"),
+        ensure_ascii=True,
+        sort_keys=True,
+    )
 
 
 def resource_etag(body):
     """A quoted entity tag over the canonical form of one body."""
-    digest = hashlib.sha256(repr(body).encode("utf-8")).hexdigest()
+    digest = hashlib.sha256(canonical_json(body).encode("utf-8")).hexdigest()
     return '"' + digest[:32] + '"'
 
 
@@ -88,16 +93,15 @@ def parse_etag_list(header):
             tags.append("*")
             index += 1
             continue
-        weak = False
+        start = index
         if text.startswith("W/", index):
-            weak = True
             index += 2
         if index >= len(text) or text[index] != '"':
             raise ValueError(ERROR)
         close = text.find('"', index + 1)
         if close < 0:
             raise ValueError(ERROR)
-        tags.append(text[index : close + 1])
+        tags.append(text[start : close + 1])
         index = close + 1
     if not tags:
         raise ValueError(ERROR)
@@ -107,20 +111,22 @@ def parse_etag_list(header):
 
 
 def _matched(tags, etag, weak):
-    if "*" in tags:
+    if etag is None:
         return False
-    compare = _weak_eq
-    return etag is not None and any(compare(tag, etag) for tag in tags)
+    if "*" in tags:
+        return True
+    compare = _weak_eq if weak else _strong_eq
+    return any(compare(tag, etag) for tag in tags)
 
 
 def precondition(etag, if_match=None, if_none_match=None):
     """Decide a conditional request for a resource with this current tag."""
-    if if_match is not None:
-        if not _matched(parse_etag_list(if_match), etag, False):
-            return "precondition_failed"
     if if_none_match is not None:
         if _matched(parse_etag_list(if_none_match), etag, True):
             return "not_modified"
+    if if_match is not None:
+        if not _matched(parse_etag_list(if_match), etag, False):
+            return "precondition_failed"
     return "proceed"
 
 
@@ -171,11 +177,13 @@ def apply_patch(body, operations):
         key = path[1:]
         if key not in FIELDS:
             raise ValueError(ERROR)
+        if key in seen:
+            raise ValueError(ERROR)
         seen.add(key)
         if op == "remove":
             if key not in current:
                 raise ValueError(ERROR)
-            current[key] = None
+            del current[key]
         else:
             if "value" not in operation:
                 raise ValueError(ERROR)
@@ -248,17 +256,17 @@ def update_resource(store, resource_id, operations, if_match=None, if_none_match
     except ValueError:
         return _refuse(result, attempted, "malformed_precondition")
     if decision != "proceed":
-        return _refuse(result, attempted, "precondition_failed")
+        return _refuse(result, attempted, decision)
     result["stage"] = "apply"
     attempted.append("apply")
     try:
         updated = apply_patch(record["body"], operations)
     except ValueError:
         return _refuse(result, attempted, "patch_failed")
-    etag = resource_etag(record["body"])
     record["body"] = updated
     record["version"] += 1
     record["modified"] = now
+    etag = resource_etag(updated)
     result["stage"] = "settle"
     attempted.append("settle")
     result.update(
